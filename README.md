@@ -2,7 +2,7 @@
 
 _termv-gui - graphical IPTV channel browser (iptv-org) using mpv._
 
-<img width="1920" height="1080" alt="img" src="img.png" />
+<img width="1366" height="768" alt="img" src="img.png" />
 
 ### Dependencies:
 
