@@ -7,6 +7,7 @@
 
 - Dependencies Arch-linux: `python pyside6 mpv`
 - Dependencies Void-linux: `mpv python3 python3-pyside6 python3-pyside6-gui python3-pyside6-widgets`
+- Dependencies Ubuntu/Debian linux: `mpv python3 python3-pyside6.qtgui python3-pyside6.qtwidgets`
 
 ## Install:
 
