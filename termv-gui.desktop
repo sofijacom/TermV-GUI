@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=TermV GUI
+Comment=Watch IPTV channels with mpv
+Exec=python3 $HOME/.local/bin/termv-gui.py
+Icon=termv-gui
+Terminal=false
+Categories=AudioVideo;Video;Player;
