@@ -1,1 +1,17 @@
-# Termv-GUI-
+# TermV-GUI
+
+## termv-gui - graphical IPTV channel browser (iptv-org) using mpv.
+### Website: https://github.com/iptv-org
+
+- Dependencies Arch-linux: python, pyside6, mpv
+- Dependencies Void-linux: mpv, python3, python3-pyside6, python3-pyside6-gui, python3-pyside6-widgets
+
+## Install:
+
+```
+mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/48x48/apps
+cp termv-gui.py ~/.local/bin/ && chmod +x ~/.local/bin/termv-gui.py
+cp termv-gui.png ~/.local/share/icons/hicolor/48x48/apps/
+sed "s|^Exec=.*|Exec=python3 $HOME/.local/bin/termv-gui.py|" termv-gui.desktop > ~/.local/share/applications/termv-gui.desktop
+update-desktop-database ~/.local/share/applications 2>/dev/null
+```
