@@ -1,4 +1,4 @@
-# TermV-GUI
+## TermV-GUI
 
 _termv-gui - graphical IPTV channel browser (iptv-org) using mpv._
 
