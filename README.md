@@ -24,6 +24,7 @@ sudo pacman -Syu mpv python pyside6
 ```
 
 ### Install:
+_Run it in the terminal inside the unpacked archive_
 
 ```
 mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/48x48/apps
