@@ -4,10 +4,24 @@
 
 <img width="1920" height="1080" alt="img" src="img.png" />
 
+### Dependencies:
 
-- Dependencies Arch-linux: `mpv python pyside6`
-- Dependencies Void-linux: `mpv python3 python3-pyside6 python3-pyside6-gui python3-pyside6-widgets`
-- Dependencies Ubuntu/Debian linux: `mpv python3 python3-pyside6.qtgui python3-pyside6.qtwidgets`
+```
+# Debian/Ubuntu
+sudo apt install mpv python3 \
+  python3-pyside6.qtgui python3-pyside6.qtwidgets
+```
+
+```
+# Void-linux
+sudo xbps-install -Su mpv python3 \
+  python3-pyside6 python3-pyside6-gui python3-pyside6-widgets
+```
+
+```
+# Arch-linux
+sudo pacman -Syu mpv python pyside6
+```
 
 ## Install:
 
