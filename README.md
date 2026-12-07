@@ -1,6 +1,6 @@
 # TermV-GUI
 
-### _termv-gui - graphical IPTV channel browser (iptv-org) using mpv._
+_termv-gui - graphical IPTV channel browser (iptv-org) using mpv._
 
 <img width="1920" height="1080" alt="img" src="img.png" />
 
@@ -23,7 +23,7 @@ sudo xbps-install -Su mpv python3 \
 sudo pacman -Syu mpv python pyside6
 ```
 
-## Install:
+### Install:
 
 ```
 mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/48x48/apps
