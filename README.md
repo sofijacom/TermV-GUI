@@ -11,13 +11,13 @@ _termv-gui - graphical IPTV channel browser (iptv-org) using mpv._
 ```
 # Debian/Ubuntu
 sudo apt install mpv python3 \
-  python3-pyside6.qtgui python3-pyside6.qtwidgets python3-pyside6.qtnetwork
+  python3-pyside6.qtgui python3-pyside6.qtwidgets python3-pyside6.qtnetwork python3-pyside6.qtsvg
 ```
 
 ```
 # Void-linux
 sudo xbps-install -Su mpv python3 \
-  python3-pyside6 python3-pyside6-gui python3-pyside6-widgets python3-pyside6-network
+  python3-pyside6 python3-pyside6-gui python3-pyside6-widgets python3-pyside6-network python3-pyside6-svg
 ```
 
 ```
