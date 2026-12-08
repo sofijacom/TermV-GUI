@@ -4,13 +4,15 @@
 Website: https://github.com/iptv-org
 
 Dependencies Arch: python, pyside6, mpv
-Dependencies Void: mpv, python3, python3-pyside6, python3-pyside6-gui, python3-pyside6-widgets, python3-pyside6-network
-Dependencies Ubuntu/Debian linux: mpv, python3, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-pyside6.qtnetwork
+Dependencies Void: mpv, python3, python3-pyside6, python3-pyside6-gui, python3-pyside6-widgets, python3-pyside6-network python3-pyside6-svg
+Dependencies Ubuntu/Debian linux: mpv, python3, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-pyside6.qtnetwork python3-pyside6.qtsvg
 """
+
 import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -18,12 +20,12 @@ import urllib.request
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QSettings,
-                            QSortFilterProxyModel, Qt, QThread, QUrl, QProcess, Signal)
+                            QSortFilterProxyModel, Qt, QThread, QTimer, QUrl, QProcess, Signal)
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-                               QMenu, QMessageBox, QPushButton, QTableView, QVBoxLayout,
+                               QMenu, QMessageBox, QPushButton, QSpinBox, QTableView, QVBoxLayout,
                                QWidget)
 
 API = "https://iptv-org.github.io/api"
@@ -40,6 +42,11 @@ DATA_FILE = CACHE_DIR / "gui_data_v3.json"
 LOGO_DIR = CACHE_DIR / "logos"
 FAV_FILE = CONFIG_DIR / "favorites.json"
 MAX_AGE = 24 * 3600  # refresh the list once a day
+DEFAULT_TIMEOUT = int(os.environ.get("TERMV_TIMEOUT", "10"))  # seconds before trying the next stream
+
+# mpv prints these lines once playback has really started
+STARTED_RE = re.compile(r"(^|[\r\n])(AO|VO|AV|A|V): ")
+QUIET_FLAGS = ("--quiet", "--really-quiet", "--no-terminal", "--msg-level")
 
 COLUMNS = ["★", "Name", "Category", "Language", "Country"]
 ALL = "All"
@@ -378,7 +385,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("TermV GUI")
-        self.resize(1050, 680)
+        self.resize(1150, 680)
         self.settings = QSettings("termv-gui", "termv-gui")
         self.players = []
         self.updater = None
@@ -432,6 +439,11 @@ class MainWindow(QMainWindow):
         self.nsfw.setChecked(self.settings.value("hide_nsfw", True, bool))
         self.favonly = QCheckBox("★ Favorites only")
         self.favonly.setChecked(self.settings.value("fav_only", False, bool))
+        self.timeout = QSpinBox()
+        self.timeout.setRange(3, 120)
+        self.timeout.setSuffix(" s")
+        self.timeout.setValue(self.settings.value("timeout", DEFAULT_TIMEOUT, int))
+        self.timeout.setToolTip("Seconds to wait for a stream to start playing before trying the next one")
         self.stream_combo = QComboBox()
         self.stream_combo.setMinimumWidth(220)
         self.stream_combo.setEnabled(False)
@@ -447,6 +459,9 @@ class MainWindow(QMainWindow):
         bottom.addSpacing(12)
         bottom.addWidget(QLabel("Stream:"))
         bottom.addWidget(self.stream_combo)
+        bottom.addSpacing(12)
+        bottom.addWidget(QLabel("Timeout:"))
+        bottom.addWidget(self.timeout)
         bottom.addStretch(1)
         bottom.addWidget(self.count)
         bottom.addWidget(self.btn_update)
@@ -475,6 +490,7 @@ class MainWindow(QMainWindow):
         self.btn_stop.clicked.connect(self.stop_all)
         self.btn_update.clicked.connect(self.update_lists)
         self.fullscreen.toggled.connect(lambda v: self.settings.setValue("fullscreen", v))
+        self.timeout.valueChanged.connect(lambda v: self.settings.setValue("timeout", v))
 
         for key, fn in (("Ctrl+F", lambda: (self.search.setFocus(), self.search.selectAll())),
                         ("Return", self.play_selected), ("Enter", self.play_selected),
@@ -616,7 +632,7 @@ class MainWindow(QMainWindow):
             return
         st = ch["streams"][i]
         args = [st["url"], "--no-resume-playback", f"--force-media-title={ch['name']}",
-                "--force-window=immediate"]
+                "--force-window=immediate", f"--network-timeout={self.timeout.value()}"]
         if st.get("referrer"):
             args.append(f"--referrer={st['referrer']}")
         if st.get("user_agent"):
@@ -628,25 +644,44 @@ class MainWindow(QMainWindow):
             args.append("--fs")
         proc = QProcess(self)
         proc.ch, proc.idx, proc.stopped = ch, i, False
+        proc.done, proc.started_ok, proc.timed_out = False, False, False
         proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.readyReadStandardOutput.connect(lambda p=proc: self.on_player_output(p))
         proc.finished.connect(lambda code, status, p=proc: self.player_done(p, code, status))
         proc.start("mpv", args)
         self.players.append(proc)
+        # watchdog: if mpv has not started playing in time, give up on this stream
+        if not (extra and any(f in extra for f in QUIET_FLAGS)):
+            QTimer.singleShot(self.timeout.value() * 1000, lambda p=proc: self.watchdog(p))
         n = len(ch["streams"])
         suffix = f" (stream {i + 1}/{n})" if n > 1 else ""
         self.statusBar().showMessage(f"Playing: {ch['name']}{suffix}")
 
+    def on_player_output(self, proc):
+        data = bytes(proc.readAllStandardOutput()).decode("utf-8", "ignore")
+        if not proc.started_ok and STARTED_RE.search(data):
+            proc.started_ok = True
+
+    def watchdog(self, proc):
+        if proc.done or proc.started_ok or proc.stopped:
+            return
+        proc.timed_out = True
+        proc.kill()
+
     def player_done(self, proc, code, status):
         if proc in self.players:
             self.players.remove(proc)
-        ch, idx, stopped = proc.ch, proc.idx, proc.stopped
+        ch, idx, stopped, timed_out = proc.ch, proc.idx, proc.stopped, proc.timed_out
+        proc.done = True
         proc.deleteLater()
         if stopped:
             return
-        if status == QProcess.NormalExit and code in (2, 3):  # mpv could not play the stream
+        # mpv could not play the stream (exit code 2/3) or it did not start in time
+        if timed_out or (status == QProcess.NormalExit and code in (2, 3)):
             n = len(ch["streams"])
+            reason = "timed out" if timed_out else "failed"
             if idx + 1 < n:
-                self.statusBar().showMessage(f"Stream {idx + 1} failed, trying backup {idx + 2}/{n}…")
+                self.statusBar().showMessage(f"Stream {idx + 1} {reason}, trying backup {idx + 2}/{n}…")
                 self.start_player(ch, idx + 1)
             else:
                 self.statusBar().showMessage(f"Could not play: {ch['name']}")
