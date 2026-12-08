@@ -4,9 +4,11 @@
 Website: https://github.com/iptv-org
 
 Dependencies Arch: python, pyside6, mpv
-Dependencies Void: mpv, python3, python3-pyside6, python3-pyside6-gui, python3-pyside6-widgets
+Dependencies Void: mpv, python3, python3-pyside6, python3-pyside6-gui, python3-pyside6-widgets, python3-pyside6-network
+Dependencies Ubuntu/Debian linux: mpv, python3, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-pyside6.qtnetwork
 """
 import gzip
+import hashlib
 import json
 import os
 import shutil
@@ -15,26 +17,37 @@ import time
 import urllib.request
 from pathlib import Path
 
-from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QProcess,
-                            QSortFilterProxyModel, Qt, QThread, Signal, QSettings)
-from PySide6.QtGui import QAction, QIcon, QKeySequence
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QHBoxLayout,
-                               QLabel, QLineEdit, QMainWindow, QMenu,
-                               QMessageBox, QPushButton, QTableView, QVBoxLayout,
-                               QWidget, QHeaderView, QAbstractItemView)
+from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QSettings,
+                            QSortFilterProxyModel, Qt, QThread, QUrl, QProcess, Signal)
+from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPixmap
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+                               QMenu, QMessageBox, QPushButton, QTableView, QVBoxLayout,
+                               QWidget)
 
-CHANNELS_URL = os.environ.get("TERMV_CHANNELS_URL", "https://iptv-org.github.io/api/channels.json")
-STREAMS_URL = os.environ.get("TERMV_STREAMS_URL", "https://iptv-org.github.io/api/streams.json")
+API = "https://iptv-org.github.io/api"
+CHANNELS_URL = os.environ.get("TERMV_CHANNELS_URL", f"{API}/channels.json")
+STREAMS_URL = os.environ.get("TERMV_STREAMS_URL", f"{API}/streams.json")
+FEEDS_URL = f"{API}/feeds.json"
+LANGUAGES_URL = f"{API}/languages.json"
+COUNTRIES_URL = f"{API}/countries.json"
+LOGOS_URL = f"{API}/logos.json"
+
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "termv"
-FEEDS_URL = "https://iptv-org.github.io/api/feeds.json"
-LANGUAGES_URL = "https://iptv-org.github.io/api/languages.json"
-COUNTRIES_URL = "https://iptv-org.github.io/api/countries.json"
-DATA_FILE = CACHE_DIR / "gui_data_v2.json"
-MAX_AGE = 24 * 3600  # обновлять список раз в сутки
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "termv-gui"
+DATA_FILE = CACHE_DIR / "gui_data_v3.json"
+LOGO_DIR = CACHE_DIR / "logos"
+FAV_FILE = CONFIG_DIR / "favorites.json"
+MAX_AGE = 24 * 3600  # refresh the list once a day
 
-COLUMNS = ["Name", "Category", "Language", "Country"]
+COLUMNS = ["★", "Name", "Category", "Language", "Country"]
 ALL = "All"
+ICON_W, ICON_H = 40, 28
+STAR_COL, NAME_COL = 0, 1
 
+
+# ---------------------------------------------------------------- data
 
 def fetch_json(url):
     req = urllib.request.Request(url, headers={"Accept-Encoding": "gzip", "User-Agent": "termv-gui"})
@@ -46,7 +59,7 @@ def fetch_json(url):
 
 
 def names(value):
-    """Список строк из поля, которое может быть списком строк/словарей или строкой."""
+    """List of strings from a field that may be a string or a list of strings/dicts."""
     if not value:
         return []
     if isinstance(value, str):
@@ -60,8 +73,25 @@ def names(value):
     return out
 
 
-def merge(channels, streams, feeds, lang_names, country_names):
-    # (channel, feed_id) -> языки; плюс основной фид канала
+LOGO_RANK = {"PNG": 0, "JPEG": 1, "WebP": 2, "SVG": 3, "GIF": 4}
+
+
+def pick_logos(logos):
+    """channel id -> best logo URL (prefers main logo, PNG/JPEG, size close to 128px)."""
+    best = {}
+    for lg in logos:
+        ch, url = lg.get("channel"), lg.get("url")
+        if not ch or not url:
+            continue
+        key = (1 if lg.get("feed") else 0,
+               LOGO_RANK.get(lg.get("format") or "", 9),
+               abs((lg.get("width") or 200) - 128))
+        if ch not in best or key < best[ch][0]:
+            best[ch] = (key, url)
+    return {ch: v[1] for ch, v in best.items()}
+
+
+def merge(channels, streams, feeds, lang_names, country_names, logos):
     feed_langs, main_langs, any_langs = {}, {}, {}
     for f in feeds:
         ch = f.get("channel")
@@ -72,31 +102,56 @@ def merge(channels, streams, feeds, lang_names, country_names):
         if langs and ch not in any_langs:
             any_langs[ch] = langs
 
-    first = {}
-    for st in streams:  # как unique_by(.channel) — берём первый поток
-        ch = st.get("channel")
-        if ch and st.get("url") and ch not in first:
-            first[ch] = st
+    by_channel = {}  # channel id -> list of streams (duplicates removed)
+    for st in streams:
+        ch, url = st.get("channel"), st.get("url")
+        if not ch or not url:
+            continue
+        lst = by_channel.setdefault(ch, [])
+        if any(x["url"] == url for x in lst):
+            continue
+        label = " · ".join(x for x in (st.get("quality"), st.get("title")) if x) or "Stream"
+        lst.append({"url": url, "label": label, "feed": st.get("feed"),
+                    "referrer": st.get("referrer") or "",
+                    "user_agent": st.get("user_agent") or ""})
 
+    logo_urls = pick_logos(logos)
     rows = []
     for c in channels:
         cid = c.get("id")
-        st = first.get(cid)
-        if not st:
+        sts = by_channel.get(cid)
+        if not sts:
             continue
-        langs = (feed_langs.get((cid, st.get("feed"))) or main_langs.get(cid)
+        langs = (feed_langs.get((cid, sts[0]["feed"])) or main_langs.get(cid)
                  or any_langs.get(cid) or [])
         code = str(c.get("country") or "")
         rows.append({
+            "id": cid,
             "name": c.get("name", "?"),
             "categories": names(c.get("categories")),
             "languages": langs,
             "country": country_names.get(code, code),
             "nsfw": bool(c.get("is_nsfw")),
-            "url": st["url"],
+            "logo": logo_urls.get(cid, ""),
+            "streams": sts,
         })
     rows.sort(key=lambda r: r["name"].lower())
     return rows
+
+
+def load_favs():
+    try:
+        return set(json.loads(FAV_FILE.read_text(encoding="utf-8")))
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def save_favs(favs):
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        FAV_FILE.write_text(json.dumps(sorted(favs), ensure_ascii=False), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class UpdateThread(QThread):
@@ -108,12 +163,16 @@ class UpdateThread(QThread):
             channels = fetch_json(CHANNELS_URL)
             streams = fetch_json(STREAMS_URL)
             feeds = fetch_json(FEEDS_URL)
-            lang_names = {l["code"]: l["name"] for l in fetch_json(LANGUAGES_URL)}
+            lang_names = {x["code"]: x["name"] for x in fetch_json(LANGUAGES_URL)}
             try:
-                country_names = {c["code"]: c["name"] for c in fetch_json(COUNTRIES_URL)}
+                country_names = {x["code"]: x["name"] for x in fetch_json(COUNTRIES_URL)}
             except Exception:  # noqa: BLE001
                 country_names = {}
-            rows = merge(channels, streams, feeds, lang_names, country_names)
+            try:
+                logos = fetch_json(LOGOS_URL)
+            except Exception:  # noqa: BLE001
+                logos = []
+            rows = merge(channels, streams, feeds, lang_names, country_names, logos)
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
             DATA_FILE.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
             self.done.emit(rows)
@@ -121,15 +180,121 @@ class UpdateThread(QThread):
             self.failed.emit(str(e))
 
 
+# ---------------------------------------------------------------- logos
+
+class LogoLoader(QObject):
+    """Loads channel logos lazily (only for visible rows) and caches them on disk."""
+    loaded = Signal(str)
+    MAX_ACTIVE = 6
+
+    def __init__(self):
+        super().__init__()
+        self.nam = QNetworkAccessManager(self)
+        self.nam.setRedirectPolicy(QNetworkRequest.NoLessSafeRedirectPolicy)
+        self.pix = {}
+        self.failed = set()
+        self.queue = []
+        self.queued = set()
+        self.active = 0
+        LOGO_DIR.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def path(url):
+        return LOGO_DIR / hashlib.sha1(url.encode()).hexdigest()
+
+    @staticmethod
+    def make_pixmap(data):
+        src = QPixmap()
+        if not data or not src.loadFromData(data) or src.isNull():
+            return None
+        src = src.scaled(ICON_W, ICON_H, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        canvas = QPixmap(ICON_W, ICON_H)
+        canvas.fill(Qt.transparent)
+        p = QPainter(canvas)
+        p.drawPixmap((ICON_W - src.width()) // 2, (ICON_H - src.height()) // 2, src)
+        p.end()
+        return canvas
+
+    def get(self, url):
+        """QPixmap if ready, False if impossible to load, None if loading is pending."""
+        if url in self.pix:
+            return self.pix[url]
+        if url in self.failed:
+            return False
+        p = self.path(url)
+        if p.exists():
+            pm = self.make_pixmap(p.read_bytes())
+            if pm:
+                self.pix[url] = pm
+                return pm
+            self.failed.add(url)
+            return False
+        if url not in self.queued:
+            self.queued.add(url)
+            self.queue.append(url)  # LIFO: the most recently shown rows load first
+            self.pump()
+        return None
+
+    def pump(self):
+        while self.active < self.MAX_ACTIVE and self.queue:
+            url = self.queue.pop()
+            self.active += 1
+            req = QNetworkRequest(QUrl(url))
+            req.setTransferTimeout(10000)
+            reply = self.nam.get(req)
+            reply.finished.connect(lambda r=reply, u=url: self.done(r, u))
+
+    def done(self, reply, url):
+        self.active -= 1
+        self.queued.discard(url)
+        data = bytes(reply.readAll()) if reply.error() == QNetworkReply.NoError else b""
+        reply.deleteLater()
+        pm = self.make_pixmap(data)
+        if pm:
+            try:
+                self.path(url).write_bytes(data)
+            except OSError:
+                pass
+            self.pix[url] = pm
+            self.loaded.emit(url)
+        else:
+            self.failed.add(url)
+        self.pump()
+
+
+# ---------------------------------------------------------------- model
+
 class ChannelModel(QAbstractTableModel):
     def __init__(self):
         super().__init__()
         self.rows = []
+        self.favs = load_favs()
+        self.pending = {}
+        self.blank = QPixmap(ICON_W, ICON_H)
+        self.blank.fill(Qt.transparent)
+        self.loader = LogoLoader()
+        self.loader.loaded.connect(self.on_logo)
 
     def set_rows(self, rows):
         self.beginResetModel()
         self.rows = rows
+        self.pending = {}
         self.endResetModel()
+
+    def toggle_fav(self, row):
+        cid = self.rows[row]["id"]
+        if cid in self.favs:
+            self.favs.discard(cid)
+        else:
+            self.favs.add(cid)
+        save_favs(self.favs)
+        i = self.index(row, STAR_COL)
+        self.dataChanged.emit(i, i)
+
+    def on_logo(self, url):
+        for r in self.pending.pop(url, ()):
+            i = self.index(r, NAME_COL)
+            self.dataChanged.emit(i, i, [Qt.DecorationRole])
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
@@ -138,37 +303,63 @@ class ChannelModel(QAbstractTableModel):
         return len(COLUMNS)
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
-        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
-            return COLUMNS[section]
+        if orientation == Qt.Horizontal:
+            if role == Qt.DisplayRole:
+                return COLUMNS[section]
+            if role == Qt.ToolTipRole and section == STAR_COL:
+                return "Favorites"
 
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid():
             return None
         r = self.rows[index.row()]
+        col = index.column()
+        fav = r["id"] in self.favs
         if role == Qt.DisplayRole:
-            return [r["name"], ", ".join(r["categories"]),
-                    ", ".join(r["languages"]), r["country"]][index.column()]
+            if col == STAR_COL:
+                return "★" if fav else "☆"
+            return [None, r["name"], ", ".join(r["categories"]),
+                    ", ".join(r["languages"]), r["country"]][col]
+        if role == Qt.DecorationRole and col == NAME_COL:
+            if not r["logo"]:
+                return self.blank
+            pm = self.loader.get(r["logo"])
+            if pm is None:
+                self.pending.setdefault(r["logo"], set()).add(index.row())
+                return self.blank
+            return pm or self.blank
+        if role == Qt.TextAlignmentRole and col == STAR_COL:
+            return Qt.AlignCenter
+        if role == Qt.ForegroundRole and col == STAR_COL and fav:
+            return QColor("#e6a817")
+        if role == Qt.ToolTipRole:
+            if col == STAR_COL:
+                return "Click to add/remove from favorites"
+            return r["streams"][0]["url"]
         if role == Qt.UserRole:
             return r
-        if role == Qt.ToolTipRole:
-            return r["url"]
 
 
 class FilterProxy(QSortFilterProxyModel):
     def __init__(self):
         super().__init__()
+        self.setSortCaseSensitivity(Qt.CaseInsensitive)
         self.text = ""
         self.category = ALL
         self.language = ALL
         self.country = ALL
         self.hide_nsfw = True
+        self.fav_only = False
 
     def refresh(self):
         self.invalidateFilter()
 
     def filterAcceptsRow(self, row, parent):
-        r = self.sourceModel().rows[row]
+        model = self.sourceModel()
+        r = model.rows[row]
         if self.hide_nsfw and r["nsfw"]:
+            return False
+        if self.fav_only and r["id"] not in model.favs:
             return False
         if self.category != ALL and self.category not in r["categories"]:
             return False
@@ -181,20 +372,23 @@ class FilterProxy(QSortFilterProxyModel):
         return True
 
 
+# ---------------------------------------------------------------- window
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("TermV GUI")
-        self.resize(950, 650)
+        self.resize(1050, 680)
         self.settings = QSettings("termv-gui", "termv-gui")
         self.players = []
         self.updater = None
+        self.combo_cid = None
 
         self.model = ChannelModel()
         self.proxy = FilterProxy()
         self.proxy.setSourceModel(self.model)
 
-        # --- верхняя панель
+        # --- top bar
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search channel…  (Ctrl+F)")
         self.search.setClearButtonEnabled(True)
@@ -211,26 +405,36 @@ class MainWindow(QMainWindow):
             filters.addWidget(QLabel(label))
             filters.addWidget(cb, 1)
 
-        # --- таблица
+        # --- table
         self.table = QTableView()
         self.table.setModel(self.proxy)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSortingEnabled(True)
+        self.table.sortByColumn(NAME_COL, Qt.AscendingOrder)
+        self.table.setIconSize(self.model.blank.size())
         self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(36)
         self.table.setAlternatingRowColors(True)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         h = self.table.horizontalHeader()
-        h.setSectionResizeMode(0, QHeaderView.Stretch)
-        for i in (1, 2, 3):
+        h.setSectionResizeMode(STAR_COL, QHeaderView.Fixed)
+        self.table.setColumnWidth(STAR_COL, 42)
+        h.setSectionResizeMode(NAME_COL, QHeaderView.Stretch)
+        for i in (2, 3, 4):
             h.setSectionResizeMode(i, QHeaderView.ResizeToContents)
 
-        # --- нижняя панель
+        # --- bottom bar
         self.fullscreen = QCheckBox("Fullscreen")
         self.fullscreen.setChecked(self.settings.value("fullscreen", False, bool))
         self.nsfw = QCheckBox("Hide 18+")
         self.nsfw.setChecked(self.settings.value("hide_nsfw", True, bool))
+        self.favonly = QCheckBox("★ Favorites only")
+        self.favonly.setChecked(self.settings.value("fav_only", False, bool))
+        self.stream_combo = QComboBox()
+        self.stream_combo.setMinimumWidth(220)
+        self.stream_combo.setEnabled(False)
         self.btn_play = QPushButton("▶ Play")
         self.btn_stop = QPushButton("■ Stop all")
         self.btn_update = QPushButton("⟳ Update list")
@@ -239,6 +443,10 @@ class MainWindow(QMainWindow):
         bottom = QHBoxLayout()
         bottom.addWidget(self.fullscreen)
         bottom.addWidget(self.nsfw)
+        bottom.addWidget(self.favonly)
+        bottom.addSpacing(12)
+        bottom.addWidget(QLabel("Stream:"))
+        bottom.addWidget(self.stream_combo)
         bottom.addStretch(1)
         bottom.addWidget(self.count)
         bottom.addWidget(self.btn_update)
@@ -253,13 +461,16 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self.statusBar().showMessage("Ready")
 
-        # --- сигналы
+        # --- signals
         self.search.textChanged.connect(self.on_filter)
         for cb in (self.cat, self.lang, self.country):
             cb.currentTextChanged.connect(self.on_filter)
         self.nsfw.toggled.connect(self.on_filter)
-        self.table.doubleClicked.connect(lambda _: self.play_selected())
+        self.favonly.toggled.connect(self.on_filter)
+        self.table.clicked.connect(self.on_click)
+        self.table.doubleClicked.connect(self.on_double_click)
         self.table.customContextMenuRequested.connect(self.context_menu)
+        self.table.selectionModel().currentRowChanged.connect(lambda *_: self.refresh_streams())
         self.btn_play.clicked.connect(self.play_selected)
         self.btn_stop.clicked.connect(self.stop_all)
         self.btn_update.clicked.connect(self.update_lists)
@@ -267,7 +478,7 @@ class MainWindow(QMainWindow):
 
         for key, fn in (("Ctrl+F", lambda: (self.search.setFocus(), self.search.selectAll())),
                         ("Return", self.play_selected), ("Enter", self.play_selected),
-                        ("F5", self.update_lists)):
+                        ("Ctrl+D", self.toggle_current_fav), ("F5", self.update_lists)):
             a = QAction(self)
             a.setShortcut(QKeySequence(key))
             a.triggered.connect(fn)
@@ -278,7 +489,7 @@ class MainWindow(QMainWindow):
 
         self.load_cache()
 
-    # ---------- данные
+    # ---------- data
     def load_cache(self):
         if DATA_FILE.exists():
             try:
@@ -311,10 +522,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Update failed: {err}")
 
     def set_rows(self, rows):
+        self.combo_cid = None
         self.model.set_rows(rows)
         for cb, key in ((self.cat, "categories"), (self.lang, "languages")):
-            vals = sorted({v for r in rows for v in r[key]})
-            self.fill_combo(cb, vals)
+            self.fill_combo(cb, sorted({v for r in rows for v in r[key]}))
         self.fill_combo(self.country, sorted({r["country"] for r in rows if r["country"]}))
         self.on_filter()
 
@@ -325,8 +536,7 @@ class MainWindow(QMainWindow):
         cb.clear()
         cb.addItem(ALL)
         cb.addItems(values)
-        i = cb.findText(current)
-        cb.setCurrentIndex(max(i, 0))
+        cb.setCurrentIndex(max(cb.findText(current), 0))
         cb.blockSignals(False)
 
     def on_filter(self, *_):
@@ -336,59 +546,139 @@ class MainWindow(QMainWindow):
         p.language = self.lang.currentText()
         p.country = self.country.currentText()
         p.hide_nsfw = self.nsfw.isChecked()
+        p.fav_only = self.favonly.isChecked()
         self.settings.setValue("hide_nsfw", p.hide_nsfw)
+        self.settings.setValue("fav_only", p.fav_only)
         p.refresh()
-        self.count.setText(f"Channels: {p.rowCount()}")
+        self.update_count()
         if p.rowCount() and not self.table.currentIndex().isValid():
             self.table.selectRow(0)
+        self.refresh_streams()
 
-    # ---------- воспроизведение
+    def update_count(self):
+        self.count.setText(f"Channels: {self.proxy.rowCount()}")
+
+    # ---------- favorites
+    def on_click(self, index):
+        if index.column() == STAR_COL:
+            self.toggle_fav_at(index)
+
+    def toggle_fav_at(self, proxy_index):
+        src = self.proxy.mapToSource(proxy_index)
+        self.model.toggle_fav(src.row())
+        self.proxy.refresh()
+        self.update_count()
+
+    def toggle_current_fav(self):
+        idx = self.table.currentIndex()
+        if idx.isValid():
+            self.toggle_fav_at(idx)
+
+    # ---------- streams
     def current_channel(self):
         idx = self.table.currentIndex()
         if not idx.isValid():
             return None
-        return self.proxy.data(idx.siblingAtColumn(0), Qt.UserRole)
+        return self.proxy.data(idx.siblingAtColumn(NAME_COL), Qt.UserRole)
+
+    def refresh_streams(self):
+        ch = self.current_channel()
+        cid = ch["id"] if ch else None
+        if cid == self.combo_cid:
+            return
+        self.combo_cid = cid
+        self.stream_combo.clear()
+        if ch:
+            n = len(ch["streams"])
+            for i, s in enumerate(ch["streams"]):
+                self.stream_combo.addItem(f"{i + 1}/{n}  {s['label']}")
+        self.stream_combo.setEnabled(bool(ch) and len(ch["streams"]) > 1)
+
+    def selected_stream_index(self, ch):
+        i = self.stream_combo.currentIndex()
+        if self.combo_cid == ch["id"] and 0 <= i < len(ch["streams"]):
+            return i
+        return 0
+
+    # ---------- playback
+    def on_double_click(self, index):
+        if index.column() != STAR_COL:
+            self.play_selected()
 
     def play_selected(self):
         ch = self.current_channel()
-        if not ch:
-            return
+        if ch:
+            self.start_player(ch, self.selected_stream_index(ch))
+
+    def start_player(self, ch, i):
         if not shutil.which("mpv"):
             QMessageBox.critical(self, "Error", "mpv is not installed")
             return
-        args = [ch["url"], "--no-resume-playback", f"--force-media-title={ch['name']}",
+        st = ch["streams"][i]
+        args = [st["url"], "--no-resume-playback", f"--force-media-title={ch['name']}",
                 "--force-window=immediate"]
+        if st.get("referrer"):
+            args.append(f"--referrer={st['referrer']}")
+        if st.get("user_agent"):
+            args.append(f"--user-agent={st['user_agent']}")
         extra = os.environ.get("TERMV_DEFAULT_MPV_FLAGS")
         if extra:
             args += extra.split()
         if self.fullscreen.isChecked():
             args.append("--fs")
         proc = QProcess(self)
+        proc.ch, proc.idx, proc.stopped = ch, i, False
         proc.setProcessChannelMode(QProcess.MergedChannels)
-        proc.finished.connect(lambda *_a, p=proc: self.player_done(p))
+        proc.finished.connect(lambda code, status, p=proc: self.player_done(p, code, status))
         proc.start("mpv", args)
         self.players.append(proc)
-        self.statusBar().showMessage(f"Playing: {ch['name']}")
+        n = len(ch["streams"])
+        suffix = f" (stream {i + 1}/{n})" if n > 1 else ""
+        self.statusBar().showMessage(f"Playing: {ch['name']}{suffix}")
 
-    def player_done(self, proc):
+    def player_done(self, proc, code, status):
         if proc in self.players:
             self.players.remove(proc)
+        ch, idx, stopped = proc.ch, proc.idx, proc.stopped
         proc.deleteLater()
-        self.statusBar().showMessage("Playback finished", 3000)
+        if stopped:
+            return
+        if status == QProcess.NormalExit and code in (2, 3):  # mpv could not play the stream
+            n = len(ch["streams"])
+            if idx + 1 < n:
+                self.statusBar().showMessage(f"Stream {idx + 1} failed, trying backup {idx + 2}/{n}…")
+                self.start_player(ch, idx + 1)
+            else:
+                self.statusBar().showMessage(f"Could not play: {ch['name']}")
+        else:
+            self.statusBar().showMessage("Playback finished", 3000)
 
     def stop_all(self):
         for p in list(self.players):
+            p.stopped = True
             p.terminate()
 
-    # ---------- контекстное меню
+    # ---------- context menu
     def context_menu(self, pos):
+        idx = self.table.indexAt(pos)
+        if idx.isValid():
+            self.table.setCurrentIndex(idx)
         ch = self.current_channel()
         if not ch:
             return
         m = QMenu(self)
         m.addAction("▶ Play", self.play_selected)
+        if len(ch["streams"]) > 1:
+            sub = m.addMenu("Play stream")
+            for i, s in enumerate(ch["streams"]):
+                sub.addAction(f"{i + 1}. {s['label']}",
+                              lambda _=False, i=i: self.start_player(ch, i))
+        fav = ch["id"] in self.model.favs
+        m.addAction("☆ Remove from favorites" if fav else "★ Add to favorites",
+                    self.toggle_current_fav)
         m.addAction("Copy stream URL",
-                    lambda: QApplication.clipboard().setText(ch["url"]))
+                    lambda _=False: QApplication.clipboard().setText(
+                        ch["streams"][self.selected_stream_index(ch)]["url"]))
         m.exec(self.table.viewport().mapToGlobal(pos))
 
     def closeEvent(self, e):
@@ -401,11 +691,10 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("termv-gui")
-    app.setDesktopFileName("termv-gui")  # связывает окно с termv-gui.desktop (Wayland)
+    app.setDesktopFileName("termv-gui")  # links the window to termv-gui.desktop (Wayland)
     icon = QIcon.fromTheme("termv-gui")
     if icon.isNull():
-        local = Path(__file__).resolve().parent / "termv-gui.png"
-        icon = QIcon(str(local))
+        icon = QIcon(str(Path(__file__).resolve().parent / "termv-gui.png"))
     app.setWindowIcon(icon)
     w = MainWindow()
     w.show()
