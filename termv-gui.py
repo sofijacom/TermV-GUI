@@ -385,7 +385,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("TermV GUI")
-        self.resize(1150, 680)
+        self.resize(950, 650) # (1150, 680)
         self.settings = QSettings("termv-gui", "termv-gui")
         self.players = []
         self.updater = None
