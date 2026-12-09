@@ -6,7 +6,10 @@ _termv-gui - graphical IPTV channel browser (iptv-org) using mpv._
   <img width="1366" height="768" alt="split" src="https://github.com/sofijacom/TermV-GUI/blob/main/img.png" />
 <a/>
 
-
+<a href="https://github.com/sofijacom/TermV-GUI">
+  <img width="1366" height="768" alt="split" src="https://github.com/sofijacom/TermV-GUI/blob/main/img-mauve.png" />
+<a/>
+  
 ### Dependencies:
 
 ```
