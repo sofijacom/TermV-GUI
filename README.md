@@ -35,7 +35,7 @@ sudo pacman -Syu mpv python pyside6
 
 ```
 git clone https://github.com/sofijacom/TermV-GUI.git
-cd Termv-GUI
+cd TermV-GUI
 mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/48x48/apps
 cp termv-gui.py ~/.local/bin/ && chmod +x ~/.local/bin/termv-gui.py
 cp termv-gui.png ~/.local/share/icons/hicolor/48x48/apps/
