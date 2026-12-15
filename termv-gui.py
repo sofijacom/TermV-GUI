@@ -4,8 +4,8 @@
 Website: https://github.com/iptv-org
 
 Dependencies Arch: python, pyside6, mpv
-Dependencies Void: mpv, python3, python3-pyside6, python3-pyside6-gui, python3-pyside6-widgets, python3-pyside6-network python3-pyside6-svg
-Dependencies Ubuntu/Debian 13 (Trixie): mpv, python3, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-pyside6.qtnetwork python3-pyside6.qtsvg
+Dependencies Void: mpv, python3, python3-pyside6, python3-pyside6-gui, python3-pyside6-widgets, python3-pyside6-svg
+Dependencies Ubuntu/Debian 13 (Trixie): mpv, python3, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-pyside6.qtsvg
 """
 
 import gzip
@@ -15,14 +15,14 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QSettings,
-                            QSortFilterProxyModel, Qt, QThread, QTimer, QUrl, QProcess, Signal)
+                            QSortFilterProxyModel, Qt, QThread, QTimer, QProcess, Signal)
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPixmap
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
                                QMenu, QMessageBox, QPushButton, QSpinBox, QTableView, QVBoxLayout,
@@ -189,15 +189,22 @@ class UpdateThread(QThread):
 
 # ---------------------------------------------------------------- logos
 
+def fetch_bytes(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "termv-gui"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.read()
+
+
 class LogoLoader(QObject):
     """Loads channel logos lazily (only for visible rows) and caches them on disk."""
     loaded = Signal(str)
+    got = Signal(str, bytes)  # downloaded data from a worker thread -> GUI thread
     MAX_ACTIVE = 6
 
     def __init__(self):
         super().__init__()
-        self.nam = QNetworkAccessManager(self)
-        self.nam.setRedirectPolicy(QNetworkRequest.NoLessSafeRedirectPolicy)
+        self.got.connect(self.done)
+        self.warned = False
         self.pix = {}
         self.failed = set()
         self.queue = []
@@ -246,16 +253,22 @@ class LogoLoader(QObject):
         while self.active < self.MAX_ACTIVE and self.queue:
             url = self.queue.pop()
             self.active += 1
-            req = QNetworkRequest(QUrl(url))
-            req.setTransferTimeout(10000)
-            reply = self.nam.get(req)
-            reply.finished.connect(lambda r=reply, u=url: self.done(r, u))
+            threading.Thread(target=self.fetch, args=(url,), daemon=True).start()
 
-    def done(self, reply, url):
+    def fetch(self, url):
+        """Runs in a worker thread: download with urllib (same as the channel list)."""
+        try:
+            data = fetch_bytes(url)
+        except Exception as e:  # noqa: BLE001
+            data = b""
+            if not self.warned:
+                self.warned = True
+                print(f"termv-gui: logo download failed: {url}: {e}", file=sys.stderr)
+        self.got.emit(url, data)
+
+    def done(self, url, data):
         self.active -= 1
         self.queued.discard(url)
-        data = bytes(reply.readAll()) if reply.error() == QNetworkReply.NoError else b""
-        reply.deleteLater()
         pm = self.make_pixmap(data)
         if pm:
             try:
